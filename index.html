@@ -1324,26 +1324,35 @@ function withL3Quota(channel) {
 
 function getChannelRemovalReason({ allocated_qty, can_use_qty }) {
   if (allocated_qty === 0) return null;
-  if (can_use_qty > 0) return '仍有可配回的配額，請先配回總倉或所屬通路分組。';
+  if (can_use_qty > 0) return '仍有可配額，請先將其配回總倉。';
   return '配額全數由訂單預扣，請等訂單出貨或取消。';
 }
 
 function warnChannelRemovalBlocked(blockedChannels, isBatch) {
+  const sections = [
+    {
+      description: '以下通路仍有可配額，請先將其配回總倉',
+      channels: blockedChannels.filter((channel) => channel.can_use_qty > 0),
+    },
+    {
+      description: '以下通路的配額全數由訂單預扣，請等訂單出貨或取消',
+      channels: blockedChannels.filter((channel) => channel.can_use_qty === 0),
+    },
+  ];
   Modal.warning({
     title: isBatch ? '無法移除全部銷售通路' : '無法移除銷售通路',
     width: 560,
     content: (
-      <>
-        {isBatch && <p>已保留全部選擇。以下通路仍有配額：</p>}
-        <ul style={{ maxHeight: '40vh', overflowY: 'auto', paddingInlineStart: 20, marginBottom: 0 }}>
-          {blockedChannels.map(({ channel, reason }) => (
-            <li key={channel.id} style={{ marginTop: 8 }}>
-              <strong>{channel.name}</strong>
-              <div>{reason}</div>
-            </li>
-          ))}
-        </ul>
-      </>
+      <div style={{ maxHeight: '40vh', overflowY: 'auto' }}>
+        {sections.filter(({ channels }) => channels.length > 0).map(({ description, channels }) => (
+          <section key={description}>
+            <p style={{ marginBottom: 4 }}>{description}</p>
+            <ul style={{ paddingInlineStart: 20 }}>
+              {channels.map((channel) => <li key={channel.id}>{channel.name}</li>)}
+            </ul>
+          </section>
+        ))}
+      </div>
     ),
     okText: '確定',
   });
@@ -2245,8 +2254,7 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
     for (const id of removedIds) {
       const channel = idToChannel.get(id);
       if (!editingHubId || channel?.l2_hub_id !== editingHubId) continue;
-      const reason = getChannelRemovalReason(channel);
-      if (reason) blockedChannels.push({ channel, reason });
+      if (getChannelRemovalReason(channel)) blockedChannels.push(channel);
     }
     if (blockedChannels.length > 0) {
       warnChannelRemovalBlocked(blockedChannels, isBatch);
