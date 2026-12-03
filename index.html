@@ -1069,6 +1069,9 @@ function buildChannelProducts() {
       });
 
       l3List.forEach((l3, l3Index) => {
+        // 線上2C 示範同一批通路的不同配額狀態。
+        if (l3.name === 'B2C-寶雅EC') return;
+
         let allocatableQty = Math.min(
           actualQty,
           Math.floor(actualQty * (0.35 + ((i + l3Index) % 5) * 0.1)),
@@ -1076,6 +1079,9 @@ function buildChannelProducts() {
         if (l2.name === '線上2C' && l3.name === 'B2C-PChome' && i === 0) {
           allocatableQty = 120;
         }
+
+        const allocatedQty = Math.max(allocatableQty, Math.floor(allocatableQty * 1.1));
+        if (l3.name === 'B2C-誠品') allocatableQty = 0;
 
         rows.push({
           key: `ch-${l2.id}-p${String(i + 1).padStart(2, '0')}-${l3.id}`,
@@ -1087,7 +1093,7 @@ function buildChannelProducts() {
           productName: template.name,
           expiryBatch: EXPIRY_BATCHES[i],
           allocatableQty,
-          actualQty: Math.max(allocatableQty, Math.floor(allocatableQty * 1.1)),
+          actualQty: allocatedQty,
           mainAllocatableQty: getMainAllocatableQty(template.sku),
           ...nearExpiry,
         });
@@ -1302,21 +1308,50 @@ function rowHasStock(row) {
 function hasL2RemainingProducts(l2Id, rows = WAREHOUSE_PRODUCT_MOCK) {
   return rows.some((row) => row.l2Id === l2Id && rowHasStock(row));
 }
-function hasAnyL3RemainingProducts(l3Ids, rows = WAREHOUSE_PRODUCT_MOCK) {
-  return l3Ids.some((id) => rows.some((row) => row.l3Id === id && rowHasStock(row)));
+const l3QuotaById = new Map();
+for (const row of WAREHOUSE_PRODUCT_MOCK) {
+  if (!row.l3Id) continue;
+  const quota = l3QuotaById.get(row.l3Id) ?? { allocated_qty: 0, can_use_qty: 0 };
+  quota.allocated_qty += row.actualQty;
+  quota.can_use_qty += row.allocatableQty;
+  l3QuotaById.set(row.l3Id, quota);
 }
-function warnMustReturnStockBeforeDelete(scope) {
+
+function withL3Quota(channel) {
+  const quota = l3QuotaById.get(channel.id) ?? { allocated_qty: 0, can_use_qty: 0 };
+  return { ...channel, ...quota };
+}
+
+function getChannelRemovalReason({ allocated_qty, can_use_qty }) {
+  if (allocated_qty === 0) return null;
+  if (can_use_qty > 0) return '仍有可配回的配額，請先配回總倉或所屬通路分組。';
+  return '配額全數由訂單預扣，請等訂單出貨或取消。';
+}
+
+function warnChannelRemovalBlocked(blockedChannels, isBatch) {
   Modal.warning({
-    title: scope === 'l2'
-      ? '需先將所有商品配回至總倉'
-      : '需先將所有商品配回至總倉或所屬通路分組',
+    title: isBatch ? '無法移除全部銷售通路' : '無法移除銷售通路',
+    width: 560,
+    content: (
+      <>
+        {isBatch && <p>已保留全部選擇。以下通路仍有配額：</p>}
+        <ul style={{ maxHeight: '40vh', overflowY: 'auto', paddingInlineStart: 20, marginBottom: 0 }}>
+          {blockedChannels.map(({ channel, reason }) => (
+            <li key={channel.id} style={{ marginTop: 8 }}>
+              <strong>{channel.name}</strong>
+              <div>{reason}</div>
+            </li>
+          ))}
+        </ul>
+      </>
+    ),
     okText: '確定',
   });
 }
 
 const api = {
   fetchL2Hubs: async () => { await delay(); return l2Store.map(toListItem); },
-  fetchL3Channels: async () => { await delay(); return JSON.parse(JSON.stringify(l3Store)); },
+  fetchL3Channels: async () => { await delay(); return l3Store.map(withL3Quota); },
   createL2Hub: async (p) => {
     await delay();
     const name = p.name.trim();
@@ -1338,6 +1373,13 @@ const api = {
     await delay();
     const idx = l2Store.findIndex((h) => h.id === p.id);
     if (idx === -1) return { success: false, error: { message: '找不到通路分組' } };
+    const nextIds = p.l3_channel_ids ?? [];
+    const blockedChannel = l3Store.find((channel) => channel.l2_hub_id === p.id
+      && !nextIds.includes(channel.id) && getChannelRemovalReason(withL3Quota(channel)));
+    if (blockedChannel) {
+      const reason = getChannelRemovalReason(withL3Quota(blockedChannel));
+      return { success: false, error: { message: `${blockedChannel.name}：${reason}` } };
+    }
     const name = p.name.trim();
     if (l2Store.some((h) => h.name === name && h.id !== p.id)) return { success: false, error: { message: '通路分組名稱不可重複' } };
     l2Store[idx] = {
@@ -1348,7 +1390,7 @@ const api = {
       status: p.status,
       updated_at: new Date().toISOString(),
     };
-    bindL3(p.id, p.l3_channel_ids ?? [], p.l3_acceptance_rules ?? []);
+    bindL3(p.id, nextIds, p.l3_acceptance_rules ?? []);
     persistMockStores();
     return { success: true, data: toListItem(l2Store[idx]) };
   },
@@ -2197,20 +2239,17 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
     form.setFieldsValue({ l3_acceptance_rules: nextRules });
   };
 
-  const applyChange = async (nextIds) => {
+  const applyChange = (nextIds, isBatch = false) => {
     const removedIds = value.filter((id) => !nextIds.includes(id));
-    if (removedIds.length === 0) {
-      onChange?.(nextIds);
-      return;
-    }
-
-    const removedBoundIds = removedIds.filter((id) => {
+    const blockedChannels = [];
+    for (const id of removedIds) {
       const channel = idToChannel.get(id);
-      return Boolean(editingHubId && channel?.l2_hub_id === editingHubId);
-    });
-
-    if (removedBoundIds.length > 0 && hasAnyL3RemainingProducts(removedBoundIds)) {
-      warnMustReturnStockBeforeDelete('l3');
+      if (!editingHubId || channel?.l2_hub_id !== editingHubId) continue;
+      const reason = getChannelRemovalReason(channel);
+      if (reason) blockedChannels.push({ channel, reason });
+    }
+    if (blockedChannels.length > 0) {
+      warnChannelRemovalBlocked(blockedChannels, isBatch);
       return;
     }
 
@@ -2220,7 +2259,7 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
 
   const handleCurrentTypeChange = (selectedInType) => {
     const keptFromOtherTypes = value.filter((id) => !currentTypeChannelIdSet.has(id));
-    void applyChange([...keptFromOtherTypes, ...selectedInType]);
+    applyChange([...keptFromOtherTypes, ...selectedInType]);
   };
 
   const handleSelectAllForType = () => {
@@ -2231,7 +2270,7 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
       .filter((channel) => !isChannelTakenByOtherHub(channel, editingHubId))
       .map((channel) => channel.id);
     const keptFromOtherTypes = value.filter((id) => !currentTypeChannelIdSet.has(id));
-    void applyChange([...new Set([...keptFromOtherTypes, ...idsToAdd])]);
+    applyChange([...new Set([...keptFromOtherTypes, ...idsToAdd])]);
   };
 
   return (
@@ -2273,7 +2312,7 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
           </div>
           <Tooltip title="全部刪除">
             <Button type="text" icon={<DeleteOutlined />} className="sales-channel-picker__clear-all"
-              disabled={value.length === 0} onClick={() => { void applyChange([]); }} />
+              aria-label="全部刪除" disabled={value.length === 0} onClick={() => applyChange([], true)} />
           </Tooltip>
         </div>
         {selectedChannels.length === 0 ? (
@@ -2285,7 +2324,7 @@ function SalesChannelPicker({ value = [], onChange, l3Channels, editingHubId }) 
                 closeIcon={<CloseOutlined />}
                 onClose={(event) => {
                   event.preventDefault();
-                  void applyChange(value.filter((id) => id !== channel.id));
+                  applyChange(value.filter((id) => id !== channel.id));
                 }}>
                 {channel.name}
               </Tag>
@@ -2396,7 +2435,7 @@ function L2HubManagementModal({ open, l2Hubs, l3Channels, loading, onClose, onSa
         <Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditingHub(r); setDrawerOpen(true); }}>編輯</Button>
         <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => {
           if (hasL2RemainingProducts(r.id)) {
-            warnMustReturnStockBeforeDelete('l2');
+            Modal.warning({ title: '需先將所有商品配回至總倉', okText: '確定' });
             return;
           }
           if (L2_HAS_ORDERS.has(r.id)) {

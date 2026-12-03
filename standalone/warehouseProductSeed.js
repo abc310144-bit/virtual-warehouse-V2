@@ -100,6 +100,9 @@ function buildChannelProducts() {
       });
 
       l3List.forEach((l3, l3Index) => {
+        // 線上2C 示範同一批通路的不同配額狀態。
+        if (l3.name === 'B2C-寶雅EC') return;
+
         let allocatableQty = Math.min(
           actualQty,
           Math.floor(actualQty * (0.35 + ((i + l3Index) % 5) * 0.1)),
@@ -107,6 +110,9 @@ function buildChannelProducts() {
         if (l2.name === '線上2C' && l3.name === 'B2C-PChome' && i === 0) {
           allocatableQty = 120;
         }
+
+        const allocatedQty = Math.max(allocatableQty, Math.floor(allocatableQty * 1.1));
+        if (l3.name === 'B2C-誠品') allocatableQty = 0;
 
         rows.push({
           key: `ch-${l2.id}-p${String(i + 1).padStart(2, '0')}-${l3.id}`,
@@ -118,7 +124,7 @@ function buildChannelProducts() {
           productName: template.name,
           expiryBatch: EXPIRY_BATCHES[i],
           allocatableQty,
-          actualQty: Math.max(allocatableQty, Math.floor(allocatableQty * 1.1)),
+          actualQty: allocatedQty,
           mainAllocatableQty: getMainAllocatableQty(template.sku),
           ...nearExpiry,
         });
